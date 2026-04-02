@@ -4,11 +4,16 @@ import {
   Business, Hotel, Room, Booking, LedgerEntry, 
   LogisticsOrder, ChatMessage, Advertorial, AdPlan, 
   PaymentLog, ThriftAccount, Order, OrderStatus, Dispute, PlatformConfig,
-  QualityAudit, SubscriptionTier, RoomType, BuyerSignal, SignalInterest, AdCampaign, HospitalityConfig
+  QualityAudit, SubscriptionTier, RoomType, BuyerSignal, SignalInterest, AdCampaign, HospitalityConfig,
+  AppNotification
 } from '../types';
 import { triggerWebhook, WebhookEvent } from './webhookService';
 
 let _supabaseInstance: SupabaseClient | null = null;
+
+export const resetSupabaseInstance = () => {
+  _supabaseInstance = null;
+};
 
 export const getSupabase = (): SupabaseClient | null => {
   if (_supabaseInstance) return _supabaseInstance;
@@ -16,15 +21,24 @@ export const getSupabase = (): SupabaseClient | null => {
   const manualUrl = localStorage.getItem('findaba_supabase_url');
   const manualKey = localStorage.getItem('findaba_supabase_key');
   
-  // Standard priority: Local Override > Environment Variable (Vite or Process)
-  const envUrl = (typeof process !== 'undefined' && process.env) ? process.env.SUPABASE_URL : '';
-  const envKey = (typeof process !== 'undefined' && process.env) ? process.env.SUPABASE_ANON_KEY : '';
-  
-  const url = manualUrl || import.meta.env.VITE_SUPABASE_URL || envUrl;
-  const key = manualKey || import.meta.env.VITE_SUPABASE_ANON_KEY || envKey;
+  const env: any = (typeof process !== 'undefined' && process.env) ? process.env : {};
+  const meta: any = (typeof import.meta !== 'undefined' && import.meta.env) ? import.meta.env : {};
+
+  const hardcodedUrl = 'https://pqzjkvqmherngispxlzy.supabase.co';
+  const hardcodedKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBxemprdnFtaGVybmdpc3B4bHp5Iiwicm9sZSI6InFub24iLCJpYXQiOjE3Njc0MjA3MjMsImV4cCI6MjA4Mjk5NjcyM30.Oa6ZXYw5-f3BOHHafFsLPtuBgmV4yOu5BMpulyDC-oc';
+
+  // Standard priority: Local Override > Environment Variable (Vite or Process) > Hardcoded Fallback
+  const url = manualUrl || meta.VITE_SUPABASE_URL || env.SUPABASE_URL || hardcodedUrl;
+  const key = manualKey || meta.VITE_SUPABASE_ANON_KEY || env.SUPABASE_ANON_KEY || hardcodedKey;
 
   if (!url || !key || url === 'undefined' || key === 'undefined') {
     console.warn("[Registry] Signal missing. URL:", !!url, "Key:", !!key);
+    return null;
+  }
+
+  // Prevent using the app's own URL as Supabase URL (common misconfiguration)
+  if (url.includes(window.location.hostname) && !url.includes('supabase.co')) {
+    console.error("[Registry] Loopback detected: Supabase URL points to the application itself. This will cause SYNC ERROR (HTML response). URL:", url);
     return null;
   }
 
@@ -36,6 +50,7 @@ export const getSupabase = (): SupabaseClient | null => {
         detectSessionInUrl: true
       } 
     });
+    console.log(`[Registry] Client initialized with URL: ${url.substring(0, 20)}...`);
     return _supabaseInstance;
   } catch (e) { 
     console.error("[Registry] Client initialization fault:", e);
@@ -116,11 +131,14 @@ export const checkDatabaseHealth = async (url?: string, key?: string) => {
     // Attempt to probe the businesses table
     const { error } = await client.from('businesses').select('id').limit(1);
     if (error) {
+      console.error("[Supabase] Health probe failed:", error);
       if (error.code === '42P01') return { status: 'unhealthy' as const, message: 'Schema missing: RUN SQL in Supabase Editor.' };
+      if (error.message.includes('Unexpected token')) return { status: 'unhealthy' as const, message: 'Signal Error: Received HTML instead of JSON. Check Supabase URL.' };
       return { status: 'unhealthy' as const, message: `Signal Error: ${error.message}` };
     }
     return { status: 'healthy' as const };
   } catch (e: any) { 
+    console.error("[Supabase] Connection error:", e);
     return { status: 'unhealthy' as const, message: e.message || 'Connection refused by gateway.' }; 
   }
 };
@@ -139,11 +157,9 @@ export const purgeLocalRegistry = () => {
 };
 
 export const getRegistryConfig = () => {
-  const envUrl = (typeof process !== 'undefined' && process.env) ? process.env.SUPABASE_URL : '';
-  const envKey = (typeof process !== 'undefined' && process.env) ? process.env.SUPABASE_ANON_KEY : '';
   return {
-    url: localStorage.getItem('findaba_supabase_url') || envUrl || '',
-    key: localStorage.getItem('findaba_supabase_key') || envKey || ''
+    url: localStorage.getItem('findaba_supabase_url') || process.env.SUPABASE_URL || '',
+    key: localStorage.getItem('findaba_supabase_key') || process.env.SUPABASE_ANON_KEY || ''
   };
 };
 
@@ -207,6 +223,7 @@ export const fetchPlatformConfig = async (): Promise<PlatformConfig | null> => {
     const { data, error } = await client.from('platform_config').select('*').eq('id', 1).maybeSingle();
     if (error) {
       if (error.code === '42P01') return parsedLocal || defaultConfig;
+      if (error.message.includes('Unexpected token')) return parsedLocal || defaultConfig;
       throw error;
     }
     
@@ -330,6 +347,7 @@ export const fetchAllBusinesses = async (): Promise<Business[]> => {
   try {
     const { data, error } = await client.from('businesses').select('*').order('created_at', { ascending: false });
     if (error && error.code === '42P01') return [];
+    if (error && error.message.includes('Unexpected token')) return [];
     return data || [];
   } catch (e) { return []; }
 };
@@ -342,8 +360,9 @@ export const updateBusinessInDB = async (id: string, updates: Partial<Business>)
 
 export const saveBusinessToDB = async (business: Business) => {
   const client = getSupabase();
-  if (!client) return;
-  await client.from('businesses').insert(business);
+  if (!client) throw new Error("Registry Offline");
+  const { error } = await client.from('businesses').insert(business);
+  if (error) throw error;
   
   // Trigger Automation Webhook
   triggerWebhook(WebhookEvent.NEW_REGISTRATION, business);
@@ -355,6 +374,7 @@ export const fetchFavorites = async (userId: string): Promise<string[]> => {
   try {
     const { data, error } = await client.from('favorites').select('business_id').eq('user_id', userId);
     if (error && error.code === '42P01') return [];
+    if (error && error.message.includes('Unexpected token')) return [];
     return data?.map(f => f.business_id) || [];
   } catch (e) { return []; }
 };
@@ -378,6 +398,7 @@ export const fetchAllAdvertorials = async (): Promise<Advertorial[]> => {
   try {
     const { data, error } = await client.from('advertorials').select('*').order('created_at', { ascending: false });
     if (error && error.code === '42P01') return [];
+    if (error && error.message.includes('Unexpected token')) return [];
     return data || [];
   } catch (e) { return []; }
 };
@@ -404,21 +425,44 @@ export const activatePlanFeatures = async (businessId: string, planId: string) =
 export const fetchThriftAccount = async (email: string): Promise<ThriftAccount | null> => {
   const client = getSupabase();
   if (!client) return null;
-  const { data } = await client.from('thrift_accounts').select('*').eq('user_email', email).maybeSingle();
-  return data;
+  try {
+    const { data, error } = await client.from('thrift_accounts').select('*').eq('user_email', email).maybeSingle();
+    if (error) {
+      if (error.code === '42P01') throw new Error("Thrift Table Missing: Please run SQL setup.");
+      if (error.message.includes('Unexpected token')) throw new Error("Signal Error: Received HTML instead of JSON. Check Supabase URL.");
+      throw error;
+    }
+    return data;
+  } catch (e: any) {
+    console.error("[Thrift] Fetch fault:", e);
+    throw e;
+  }
 };
 
 export const createThriftAccount = async (email: string, cycle: string) => {
   const client = getSupabase();
   if (!client) return;
-  await client.from('thrift_accounts').insert({ user_email: email, cycle, total_saved: 0, status: 'active', start_date: new Date().toISOString() });
+  const { error } = await client.from('thrift_accounts').insert({ user_email: email, cycle, total_saved: 0, status: 'active', start_date: new Date().toISOString() });
+  if (error) throw error;
 };
 
 export const saveThriftContribution = async (email: string, amount: number) => {
   const client = getSupabase();
-  if (!client) return;
-  const account = await fetchThriftAccount(email);
-  if (account) await client.from('thrift_accounts').update({ total_saved: Number(account.total_saved) + amount }).eq('user_email', email);
+  if (!client) throw new Error("Registry Offline");
+  
+  try {
+    const account = await fetchThriftAccount(email);
+    if (!account) throw new Error("No active thrift account found for this user.");
+    
+    const { error } = await client.from('thrift_accounts').update({ 
+      total_saved: Number(account.total_saved) + amount 
+    }).eq('user_email', email);
+    
+    if (error) throw error;
+  } catch (e: any) {
+    console.error("[Thrift] Sync fault:", e);
+    throw e;
+  }
 };
 
 export const updateThriftAccountSettlement = async (email: string, details: any) => {
@@ -662,6 +706,51 @@ export const trackAdvertorialView = async (id: string) => {
   if (data) {
     await client.from('advertorials').update({ views: (data.views || 0) + 1 }).eq('id', id);
   }
+};
+
+export const createWelcomeNotification = async (userId: string) => {
+  const client = getSupabase();
+  if (!client) return;
+  
+  const { error } = await client
+    .from('notifications')
+    .insert([
+      {
+        user_id: userId,
+        title: "Welcome to FindAba",
+        message: "Welcome to FindAba! We're excited to have you on board. Explore the best of Aba's industrial and creative landscape.",
+        type: 'success',
+        read: false,
+        created_at: new Date().toISOString()
+      }
+    ]);
+    
+  if (error) {
+    console.warn("[Registry] Welcome notification failed:", error.message);
+  }
+};
+
+export const fetchNotifications = async (userId: string): Promise<AppNotification[]> => {
+  const client = getSupabase();
+  if (!client) return [];
+  try {
+    const { data, error } = await client
+      .from('notifications')
+      .select('*')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false });
+    if (error && error.code === '42P01') return [];
+    return (data || []).map(n => ({
+      ...n,
+      timestamp: n.created_at || new Date().toISOString()
+    }));
+  } catch (e) { return []; }
+};
+
+export const markNotificationAsRead = async (id: string) => {
+  const client = getSupabase();
+  if (!client) return;
+  await client.from('notifications').update({ read: true }).eq('id', id);
 };
 
 // --- PURPLE FLEET & DRIVER NODE PROTOCOLS ---

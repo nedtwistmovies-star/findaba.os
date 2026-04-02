@@ -16,7 +16,7 @@ export const GitHubSync: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [isCommitting, setIsCommitting] = useState(false);
   const { addToast } = useToast();
-  const { status, loading: syncLoading, sync, commit } = useGitSync();
+  const { status, loading: syncLoading, sync, fullSync } = useGitSync();
   const [repoInput, setRepoInput] = useState(localStorage.getItem('findaba_git_repo') || '');
   const [isEditingRepo, setIsEditingRepo] = useState(false);
 
@@ -57,8 +57,13 @@ export const GitHubSync: React.FC = () => {
   const handleConnect = async () => {
     try {
       const response = await fetch('/api/auth/github/url');
-      const { url } = await response.json();
+      const data = await response.json();
       
+      if (!response.ok) {
+        throw new Error(data.error || 'Failed to get GitHub auth URL');
+      }
+
+      const { url } = data;
       const width = 600;
       const height = 700;
       const left = window.screenX + (window.outerWidth - width) / 2;
@@ -73,12 +78,13 @@ export const GitHubSync: React.FC = () => {
       if (!popup || popup.closed || typeof popup.closed === 'undefined') {
         addToast('Popup Blocked: Please allow popups for this site.', 'error');
       }
-    } catch (error) {
-      addToast('Failed to start GitHub connection', 'error');
+    } catch (error: any) {
+      console.error('GitHub Connect Error:', error);
+      addToast(`Failed to start GitHub connection: ${error.message || 'Protocol Failure'}`, 'error');
     }
   };
 
-  const [repoHealth, setRepoHealth] = useState<{ exists: boolean; lastCommit?: string } | null>(null);
+  const [repoHealth, setRepoHealth] = useState<{ exists: boolean; lastCommit?: string; error?: string } | null>(null);
 
   const checkRepoHealth = async () => {
     if (!status.repo || !user) return;
@@ -90,9 +96,20 @@ export const GitHubSync: React.FC = () => {
           exists: !!result.data,
           lastCommit: result.lastUpdated
         });
+      } else {
+        const errorMsg = result.error || response.statusText;
+        console.warn("[GitHub] Health check failed:", errorMsg);
+        setRepoHealth({
+          exists: false,
+          error: errorMsg
+        });
       }
-    } catch (e) {
-      console.error("Health check failed");
+    } catch (e: any) {
+      console.warn("Registry health check failed, using fallback");
+      setRepoHealth({
+        exists: false,
+        error: e.message
+      });
     }
   };
 
@@ -111,36 +128,7 @@ export const GitHubSync: React.FC = () => {
 
     setIsCommitting(true);
     try {
-      // 1. Fetch all project files from server
-      const filesRes = await fetch('/api/git/all-files');
-      if (!filesRes.ok) {
-        throw new Error('Failed to fetch project files');
-      }
-      const { files } = await filesRes.json();
-
-      // 2. Fetch all data from Supabase for registry.json
-      const businesses = await fetchAllBusinesses();
-      const registry = {
-        version: "17.0",
-        lastUpdated: new Date().toISOString(),
-        businesses: businesses
-      };
-
-      // 3. Prepare files for commit (merging project files with dynamic registry)
-      const finalFiles = files.map((f: any) => {
-        if (f.path === 'registry.json') {
-          return { ...f, data: registry };
-        }
-        return f;
-      });
-
-      // Ensure registry.json is present if not found in files
-      if (!finalFiles.find((f: any) => f.path === 'registry.json')) {
-        finalFiles.push({ path: 'registry.json', data: registry });
-      }
-
-      // 4. Commit to GitHub
-      const result = await commit(finalFiles, `Full Repository Sync: ${new Date().toLocaleString()}`);
+      const result = await fullSync(`Full System Sync: ${new Date().toLocaleString()}`);
       
       if (result.success) {
         addToast('Full Repository Sync Successful', 'success');
@@ -149,11 +137,11 @@ export const GitHubSync: React.FC = () => {
         }
         checkRepoHealth();
       } else {
-        addToast(result.error || 'Commit Failed', 'error');
+        addToast(result.error || 'Sync Failed', 'error');
       }
     } catch (error: any) {
       console.error('Sync Error:', error);
-      addToast('Sync Protocol Failure', 'error');
+      addToast(`Sync Error: ${error.message || 'Protocol Failure'}`, 'error');
     } finally {
       setIsCommitting(false);
     }
@@ -248,9 +236,15 @@ export const GitHubSync: React.FC = () => {
           ) : (
             <>
               {repoHealth && (
-                <div className="flex items-center justify-between px-2 py-1 bg-aba-gold/5 border border-aba-gold/10 rounded-lg animate-fade-in">
-                  <span className="text-[7px] font-black uppercase tracking-widest text-aba-gold/60">
-                    {repoHealth.exists ? 'Registry Detected' : 'No Registry Found'}
+                <div className={`flex items-center justify-between px-2 py-1 border rounded-lg animate-fade-in ${
+                  repoHealth.exists 
+                    ? 'bg-aba-gold/5 border-aba-gold/10 text-aba-gold/60' 
+                    : repoHealth.error
+                      ? 'bg-red-500/5 border-red-500/10 text-red-400/60'
+                      : 'bg-yellow-500/5 border-yellow-500/10 text-yellow-400/60'
+                }`}>
+                  <span className="text-[7px] font-black uppercase tracking-widest">
+                    {repoHealth.exists ? 'Registry Detected' : repoHealth.error ? `Error: ${repoHealth.error}` : 'No Registry Found'}
                   </span>
                   {repoHealth.lastCommit && (
                     <span className="text-[7px] font-mono text-white/20">

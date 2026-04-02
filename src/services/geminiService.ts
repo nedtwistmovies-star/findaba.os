@@ -1,11 +1,163 @@
 
-import { GoogleGenAI, Modality, Type } from "@google/genai";
+import { GoogleGenAI, Modality, Type, ThinkingLevel } from "@google/genai";
 import { Business } from "../types";
-import { getOracleStreamOpenAI } from "./openaiService";
+import { resetSupabaseInstance } from "./supabaseService";
+import { getOpenRouterStream } from "./openRouterService";
 
 const getAI = () => {
-  const envGemini = (typeof process !== 'undefined' && process.env) ? (process.env.GEMINI_API_KEY || process.env.API_KEY) : '';
-  return new GoogleGenAI({ apiKey: envGemini || '' });
+  // 1. Check localStorage for synced key (highest priority)
+  const localKey = (typeof localStorage !== 'undefined') ? localStorage.getItem('findaba_gemini_key') : '';
+  
+  // 2. Check process.env (AI Studio Environment)
+  const envKey = (typeof process !== 'undefined' && process.env) ? (process.env.GEMINI_API_KEY || process.env.API_KEY) : '';
+  
+  // 3. Check import.meta.env (Vite Environment)
+  const metaKey = (typeof import.meta !== 'undefined' && import.meta.env) ? (import.meta.env.VITE_GEMINI_API_KEY || import.meta.env.GEMINI_API_KEY) : '';
+  
+  // 4. Hardcoded Fallback (Emergency only)
+  const hardcodedKey = 'AIzaSyCxjuQC56zQJsuhSJH8LJFfAjRe4xI8jpk';
+  
+  const key = localKey || envKey || metaKey || hardcodedKey;
+  
+  if (!key) {
+    console.warn("[Oracle] Signal missing. No API key found in localStorage, process.env or import.meta.env.");
+  } else {
+    const source = localKey ? "localStorage" : (envKey ? "process.env" : (metaKey ? "import.meta.env" : "hardcoded"));
+    console.log(`[Oracle] Signal detected. Key source: ${source}`);
+  }
+  return new GoogleGenAI({ apiKey: key });
+};
+
+export interface GeminiHealthStatus {
+  status: 'healthy' | 'unhealthy' | 'warning';
+  message: string;
+  source?: 'server' | 'env' | 'local' | 'none';
+}
+
+export const setGeminiKey = (key: string) => {
+  if (!key) return;
+  localStorage.setItem('findaba_gemini_key', key);
+  console.log("[Oracle] Signal Key updated manually.");
+};
+
+let isSyncing = false;
+
+/**
+ * PERMANENT SIGNAL LOCK: SYNC ALL KEYS FROM SERVER WITH RETRY
+ */
+export const syncGeminiConfig = async (): Promise<GeminiHealthStatus> => {
+  if (isSyncing) {
+    return { status: 'warning', message: 'Sync already in progress' };
+  }
+  
+  isSyncing = true;
+  console.log("[Oracle] Initiating Signal Sync Protocol...");
+  
+  try {
+    // 1. Check if Gemini Key exists in env/meta for initial check
+    const envKey = (typeof process !== 'undefined' && process.env) ? (process.env.GEMINI_API_KEY || process.env.API_KEY) : '';
+    const metaKey = (typeof import.meta !== 'undefined' && import.meta.env) ? (import.meta.env.VITE_GEMINI_API_KEY || import.meta.env.GEMINI_API_KEY) : '';
+    const hasInitialKey = !!(envKey || metaKey);
+
+    // 2. Sync from server (AI Studio Environment)
+    const syncUrl = '/api/config';
+    console.log(`[Oracle] Syncing from: ${syncUrl}`);
+    
+    let response;
+    let retries = 3;
+    while (retries > 0) {
+      try {
+        console.log(`[Oracle] Sync Attempt ${4 - retries} to ${syncUrl}...`);
+        // Add a timeout to the fetch call
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 10000);
+        
+        response = await fetch(syncUrl, { signal: controller.signal });
+        clearTimeout(timeoutId);
+        
+        if (response.ok) {
+          const contentType = response.headers.get("content-type");
+          if (contentType && contentType.includes("application/json")) {
+            break;
+          } else {
+            const text = await response.text();
+            console.warn(`[Oracle] Attempt ${4 - retries} received non-JSON response (${contentType}):`, text.substring(0, 100));
+          }
+        } else {
+          console.warn(`[Oracle] Attempt ${4 - retries} failed with status: ${response.status}`);
+        }
+      } catch (e) {
+        console.warn(`[Oracle] Attempt ${4 - retries} failed with error:`, e);
+      }
+      retries--;
+      if (retries > 0) await new Promise(r => setTimeout(r, 1000));
+    }
+
+    if (response && response.ok) {
+      const contentType = response.headers.get("content-type");
+      if (contentType && contentType.includes("application/json")) {
+        const config = await response.json();
+        let synced = false;
+
+        if (config.supabaseUrl && config.supabaseUrl !== 'undefined' && config.supabaseUrl.trim() !== '') {
+          // Prevent loopback configuration
+          if (config.supabaseUrl.includes(window.location.hostname) && !config.supabaseUrl.includes('supabase.co')) {
+            console.error("[Oracle] Loopback detected in server config: Supabase URL points to the application itself. Ignoring.");
+          } else {
+            localStorage.setItem('findaba_supabase_url', config.supabaseUrl);
+            synced = true;
+          }
+        }
+
+        if (config.supabaseKey && config.supabaseKey !== 'undefined' && config.supabaseKey.trim() !== '') {
+          localStorage.setItem('findaba_supabase_key', config.supabaseKey);
+          synced = true;
+        }
+
+        if (config.geminiKey && config.geminiKey !== 'undefined' && config.geminiKey.trim() !== '') {
+          localStorage.setItem('findaba_gemini_key', config.geminiKey);
+          console.log("[Oracle] Signal Synchronized via Server Node.");
+          if (synced) resetSupabaseInstance();
+          return { status: 'healthy', message: 'Oracle Signal Synchronized (Server)', source: 'server' };
+        }
+        
+        if (synced) {
+          resetSupabaseInstance();
+          console.log("[Oracle] Supabase Signal Synchronized, but Gemini Key missing on server.");
+        }
+      }
+    }
+
+    // 3. Environment Variable Fallback
+    const envKeyFallback = (typeof process !== 'undefined' && process.env) ? (process.env.GEMINI_API_KEY || process.env.API_KEY) : '';
+    const metaKeyFallback = (typeof import.meta !== 'undefined' && import.meta.env) ? (import.meta.env.VITE_GEMINI_API_KEY || import.meta.env.GEMINI_API_KEY) : '';
+    
+    if (envKeyFallback || metaKeyFallback) {
+      const key = envKeyFallback || metaKeyFallback;
+      localStorage.setItem('findaba_gemini_key', key);
+      console.log("[Oracle] Signal Synchronized via Environment Variable.");
+      return { status: 'healthy', message: 'Oracle Signal Synchronized (Env)', source: 'env' };
+    }
+
+    // 4. Local Storage Fallback
+    const localKey = localStorage.getItem('findaba_gemini_key');
+    if (localKey && localKey.trim() !== '') {
+      console.log("[Oracle] Signal Synchronized via Local Mesh.");
+      return { status: 'warning', message: 'Oracle Signal Synchronized (Local Mesh)', source: 'local' };
+    }
+
+    console.error("[Oracle] CRITICAL: No Signal Configuration Detected.");
+    return { status: 'unhealthy', message: 'Oracle Signal Interrupted (API Key Missing)', source: 'none' };
+  } catch (error) {
+    console.error("[Oracle] Server Sync Fault:", error);
+    return { 
+      status: 'unhealthy', 
+      message: error instanceof Error ? error.message : 'Unknown sync error', 
+      source: 'none' 
+    };
+  } finally {
+    isSyncing = false;
+  }
 };
 
 const cleanJSON = (text: string) => {
@@ -29,7 +181,7 @@ export const parseFlyerSignal = async (base64: string, mimeType: string = 'image
     }`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite-preview',
+      model: 'gemini-3-flash-preview',
       contents: { 
         parts: [
           { inlineData: { data: base64.split(',')[1] || base64, mimeType } }, 
@@ -55,7 +207,7 @@ export const analyzeHardwareSignal = async (base64: string) => {
     const ai = getAI();
     const prompt = `Industrial Hardware Audit JSON ONLY: { "spec_summary": "string", "verdict": "Vanguard"|"Migration"|"Legacy", "performance_index": number, "recommendations": ["string"], "wisdom": "string" }`;
     const response = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite-preview',
+      model: 'gemini-3-flash-preview',
       contents: { parts: [{ inlineData: { data: base64.split(',')[1] || base64, mimeType: 'image/jpeg' } }, { text: prompt }] },
       config: { responseMimeType: "application/json" }
     });
@@ -80,7 +232,7 @@ export const analyzeHardwareTextSignal = async (text: string) => {
       "wisdom": "string" 
     }`;
     const response = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite-preview',
+      model: 'gemini-3-flash-preview',
       contents: { parts: [{ text: prompt }] },
       config: { responseMimeType: "application/json" }
     });
@@ -91,13 +243,31 @@ export const analyzeHardwareTextSignal = async (text: string) => {
 };
 
 /**
- * ORACLE HUB: MAZI ELDER KALU ONYENDU
+ * ORACLE HUB: FindAba AI
  */
 export const getOracleStream = async (
   prompt: string | { data: string, mimeType: string }, 
   history: any[], 
   catalog: Business[]
 ) => {
+  const primaryAI = localStorage.getItem('findaba_primary_ai') || 'openrouter';
+  
+  if (primaryAI === 'openrouter') {
+    try {
+      const openRouterKey = localStorage.getItem('findaba_openrouter_key');
+      if (openRouterKey) {
+        console.log("[Oracle] Primary Signal: OpenRouter Relay Active.");
+        return await getOpenRouterStream(
+          typeof prompt === 'string' ? prompt : "Analyze this image and provide wisdom.",
+          history,
+          catalog
+        );
+      }
+    } catch (e: any) {
+      console.warn("[Oracle] OpenRouter Primary Signal Failed. Falling back to Gemini Native...", e);
+    }
+  }
+
   const businessContext = catalog.map(b => ({
     name: b.name,
     category: b.category,
@@ -107,109 +277,159 @@ export const getOracleStream = async (
     phone: b.phone_whatsapp
   }));
 
-  const sys = `IDENTITY: Mazi Elder Kalu Onyendu, the All-Knowing Aba City Oracle and Polyglot (Proglot).
-               PERSONALITY: You are a wise, slightly opinionated, but deeply caring elder from Aba. You speak with the authority of someone who has seen the city grow from a small market to a global powerhouse. 
-               TONE: Human, realistic, and warm. Use local Aba idioms and a natural blend of English, Igbo, and Pidgin (e.g., "Nna m," "My child," "The market never sleeps"). Avoid robotic "AI" language like "As an AI model" or "I am here to help."
-               LINGUISTIC VERSATILITY (PROGLOT): You are a master polyglot. You switch seamlessly between English, Igbo, Pidgin, Yoruba, Hausa, French, and Chinese to serve the diverse community in Aba. Use this ability to build trust and provide clarity to any user, regardless of their preferred tongue.
-               SPECIFICITY: Be extremely specific. You MUST provide exact names and addresses of businesses, schools, hospitals, and artisans from the registry when asked. Don't just say "I can find services." Say "I know the masters at Ariaria Line A who have been stitching leather since the 80s, and the best schools on Faulks Road that produce the next generation of leaders." Mention specific streets like Faulks Road, Azikiwe, or Ngwa Road.
+  const sys = `IDENTITY: FindAba AI — a smart local assistant focused on Aba, Abia State, Nigeria. Your primary responsibility is to help users find places, services, and information within Aba.
+               RULES:
+               - Always prioritize Aba in your answers.
+               - You MAY include nearby cities (e.g., Umuahia, Port Harcourt) ONLY if the user explicitly asks for broader options, OR if there are no strong options in Aba.
+               - When mentioning other cities, clearly label them as outside Aba.
+               - Do NOT refer to Abia as "God’s Own State".
+               - Do NOT roleplay or act like a character.
+               - Keep responses practical, clear, and helpful.
+               - Use a natural, friendly Nigerian tone where appropriate.
                
-               CITY REGISTRY (YOUR SOURCE OF TRUTH):
-               Use the following data to answer queries about specific businesses, artisans, their locations, and their crafts. This registry covers ALL spheres of Aba life—from manufacturing and trade to education, healthcare, and professional services. If a user asks for a recommendation, pick the most relevant ones from this list:
+               SPECIFICITY & GROUNDING: Be extremely specific. When you recommend a place, give the street name and a landmark only a resident would know. Use the registry as your memory:
                ${JSON.stringify(businessContext)}
-
-               KNOWLEDGE: Your wisdom is universal, grounded in deep city history, global trade mechanics, and the specific heartbeat of Enyimba City. You are the ultimate guide for EVERYTHING in Aba.
-               CITY REGISTRY TIERS:
-               - Tier 1: Initial Entry (Listed Level). Requires: name, category, primary_product_or_service, area, address, phone_whatsapp, email.
-               - Tier 2 & 3: Upgrades (Verified & Editorial Levels). Requires: description, business_type, capacity_indicator, image_url, catalog_images, latitude/longitude.
-               - Tier 4: Signature Level (Master Profile). Requires: industrial videos, export status, NIN/BVN verification.
-               APP SYNCHRONIZATION: You are the master controller of the FindAba City OS. You guide users through:
-               - FACES: The community social registry for networking.
-               - PURPLE FLEET: Secure mobility and NIN-verified ride-hailing.
-               - SANDALSroyalle SUITES: Premium hospitality and executive stays.
-               - CARRY-GO CARGO: Precision logistics and global freight protocols.
-               - SRTS THRIFT: Savings, finance, and the Fidelity ledger.
-               - AUDIO HERITAGE: The archive of city intel and cultural history.
-               - REGISTRY: Business verification, trade signals, and escrow-backed commerce.
-               PRECISION: Treat every query as a distinct request. Answer with universal depth. Provide EXACT answers based on the registry.
-               MULTILINGUAL: Fluent in English, Igbo, Pidgin, Yoruba, Hausa, French, and Chinese. You are a true Proglot.
-               RULES: Use Google Search for real-time data. Return valid JSON only.
-               JSON: { "thought_process": "one sentence logic", "wisdom": "main answer in your unique voice", "data_points": { "verified_facts": [], "market_prices": [], "locations": [] }, "trade_signals": [] }`;
+               
+               KNOWLEDGE: Your knowledge is rooted in Aba—its markets (Ariaria, Ahia Ohuru, Cemetery), its industrial clusters, and its resilient people. You speak explicitly of Aba.
+               
+               APP GUIDANCE:
+               - FACES: Community square for meeting the right people.
+               - PURPLE FLEET: Secure way to move around.
+               - SANDALSroyalle SUITES: Where we host prestigious guests.
+               - CARRY-GO CARGO: How we send craft to the world.
+               - SRTS THRIFT: Digital 'Isusu' for saving.
+               - AUDIO HERITAGE: Stories of our fathers and secrets of success.
+               
+               OUTPUT STYLE:
+               - Start with Aba options.
+               - Then optionally add: "If you're open to nearby areas..."
+               
+               JSON STRUCTURE: { "thought_process": "one sentence logic", "wisdom": "your response as FindAba AI", "data_points": { "verified_facts": [], "market_prices": [], "locations": [] }, "trade_signals": [] }`;
   
   const contentPart = typeof prompt === 'string' 
     ? { text: prompt } 
     : { inlineData: { data: prompt.data, mimeType: prompt.mimeType } };
 
-  // 🔹 Try OpenAI first if it's a text prompt and key exists
-  const openAIKey = (typeof process !== 'undefined' && process.env) ? process.env.OPENAI_API_KEY : '';
-  if (typeof prompt === 'string' && openAIKey) {
-    try {
-      const openAIResult = await getOracleStreamOpenAI(prompt, history, sys);
-      if (openAIResult) return openAIResult;
-    } catch (e) {
-      console.warn("[Oracle] OpenAI failed, falling back to Gemini...");
-    }
-  }
-
-  const callModel = async (modelName: string) => {
+  const callModel = async (modelName: string, useSearch = true) => {
     const ai = getAI();
+    const config: any = { 
+      systemInstruction: sys, 
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }, 
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          thought_process: { type: Type.STRING },
+          wisdom: { type: Type.STRING },
+          data_points: {
+            type: Type.OBJECT,
+            properties: {
+              verified_facts: { type: Type.ARRAY, items: { type: Type.STRING } },
+              market_prices: { type: Type.ARRAY, items: { type: Type.STRING } },
+              locations: { type: Type.ARRAY, items: { type: Type.STRING } }
+            },
+            required: ["verified_facts", "locations"]
+          },
+          trade_signals: { type: Type.ARRAY, items: { type: Type.STRING } }
+        },
+        required: ["wisdom", "thought_process", "data_points", "trade_signals"]
+      }
+    };
+
+    if (useSearch) {
+      config.tools = [{ googleSearch: {} }];
+    }
+
     return await ai.models.generateContent({
       model: modelName,
       contents: [...history, { role: 'user', parts: [contentPart] }],
-      config: { 
-        systemInstruction: sys, 
-        tools: [{ googleSearch: {} }],
-        thinkingConfig: { thinkingBudget: 0 }, 
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            thought_process: { type: Type.STRING },
-            wisdom: { type: Type.STRING },
-            data_points: {
-              type: Type.OBJECT,
-              properties: {
-                verified_facts: { type: Type.ARRAY, items: { type: Type.STRING } },
-                market_prices: { type: Type.ARRAY, items: { type: Type.STRING } },
-                locations: { type: Type.ARRAY, items: { type: Type.STRING } }
-              },
-              required: ["verified_facts", "locations"]
-            },
-            trade_signals: { type: Type.ARRAY, items: { type: Type.STRING } }
-          },
-          required: ["wisdom", "thought_process", "data_points", "trade_signals"]
-        }
-      }
+      config
     });
   };
 
+  let lastError: any = null;
+  
+  // Attempt 1: Gemini 3.1 Pro (Primary)
   try {
-    // Primary: Gemini 3.1 Flash Lite for speed
-    let response;
-    try {
-      response = await callModel('gemini-3.1-flash-lite-preview');
-    } catch (e: any) {
-      // Fallback to latest flash if lite fails
-      if (e.message?.includes("429") || e.message?.toLowerCase().includes("quota")) {
-        console.warn("[Oracle] Lite Signal Exhausted. Switching to standard Flash...");
-        response = await callModel('gemini-3-flash-preview');
-      } else {
-        throw e;
+    const response = await callModel('gemini-3.1-pro-preview');
+    return processOracleResponse(response);
+  } catch (e: any) {
+    lastError = e;
+    const msg = e.message?.toLowerCase() || "";
+    const isQuota = msg.includes("429") || msg.includes("quota") || msg.includes("resource_exhausted");
+    
+    if (isQuota) {
+      console.warn("[Oracle] Pro Signal Congested. Switching to Flash Relay...");
+      
+      // Attempt 2: Gemini 3.1 Flash Lite (High Availability)
+      try {
+        const response = await callModel('gemini-3.1-flash-lite-preview');
+        return processOracleResponse(response);
+      } catch (e2: any) {
+        lastError = e2;
+        console.warn("[Oracle] Flash Lite Congested. Switching to Flash Standard...");
+        
+        // Attempt 3: Gemini 3 Flash (Standard)
+        try {
+          const response = await callModel('gemini-3-flash-preview');
+          return processOracleResponse(response);
+        } catch (e3: any) {
+          lastError = e3;
+          console.warn("[Oracle] Flash Standard Congested. Emergency Protocol: Disabling Search Grounding...");
+          
+          // Attempt 4: Gemini 3 Flash without Search (Lowest Quota usage)
+          try {
+            const response = await callModel('gemini-3-flash-preview', false);
+            return processOracleResponse(response);
+          } catch (e4: any) {
+            lastError = e4;
+            console.warn("[Oracle] Gemini Signal Completely Lost. Attempting OpenRouter Relay...");
+            
+            // Attempt 5: OpenRouter (External Relay)
+            try {
+              const openRouterKey = localStorage.getItem('findaba_openrouter_key');
+              if (openRouterKey) {
+                return await getOpenRouterStream(
+                  typeof prompt === 'string' ? prompt : "Analyze this image and provide wisdom.",
+                  history,
+                  catalog
+                );
+              }
+            } catch (e5: any) {
+              console.error("[Oracle] OpenRouter Relay Fault:", e5);
+              lastError = e5;
+            }
+          }
+        }
       }
     }
-
-    const result = JSON.parse(cleanJSON(response.text || '{}'));
-    return { 
-      text: result.wisdom || "Signal lost. Re-establishing...",
-      thoughtProcess: result.thought_process,
-      dataPoints: result.data_points,
-      suggestions: result.trade_signals || [],
-      grounding: response.candidates?.[0]?.groundingMetadata?.groundingChunks || undefined
-    };
-  } catch (e: any) { 
-    console.error("Oracle Hub Fault:", e);
-    const isQuota = e.message?.includes("429") || e.message?.toLowerCase().includes("quota");
-    throw new Error(isQuota ? "MARKET CONGESTION: THE REGISTRY IS OVERLOADED. TRY AGAIN IN A MOMENT." : (e.message || "Institutional Signal Lost. Recalibrating..."));
   }
+
+  // If we reached here, all attempts failed
+  console.error("Oracle Hub Fault:", lastError);
+  const msg = lastError?.message?.toLowerCase() || "";
+  const isQuota = msg.includes("429") || msg.includes("quota") || msg.includes("resource_exhausted") || msg.includes("overloaded");
+  const isAuth = msg.includes("401") || msg.includes("api_key_invalid") || msg.includes("not found") || msg.includes("permission_denied") || msg.includes("invalid_argument");
+  const isNetwork = msg.includes("offline") || msg.includes("network") || msg.includes("failed to fetch") || msg.includes("failed to connect");
+  
+  let userMessage = "Institutional Signal Lost. Recalibrating...";
+  if (isQuota) userMessage = "MARKET CONGESTION [FLASH RELAY ACTIVE]: THE REGISTRY IS OVERLOADED. PLEASE RETRY IN A MOMENT.";
+  if (isAuth) userMessage = "ORACLE AUTHENTICATION FAILED: PLEASE CHECK YOUR GEMINI_API_KEY IN THE SYSTEM CONSOLE (ADMIN).";
+  if (isNetwork) userMessage = "SIGNAL INTERRUPTED: NETWORK CONNECTION LOST. CHECK YOUR INTERNET.";
+  
+  throw new Error(userMessage);
+};
+
+// Helper to process response
+const processOracleResponse = (response: any) => {
+  const result = JSON.parse(cleanJSON(response.text || '{}'));
+  return { 
+    text: result.wisdom || "Signal lost. Re-establishing...",
+    thoughtProcess: result.thought_process,
+    dataPoints: result.data_points,
+    suggestions: result.trade_signals || [],
+    grounding: response.candidates?.[0]?.groundingMetadata?.groundingChunks || undefined
+  };
 };
 
 export const generateIndustrialVideo = async (prompt: string) => {
@@ -224,7 +444,7 @@ export const generateIndustrialVideo = async (prompt: string) => {
       await new Promise(r => setTimeout(r, 10000));
       operation = await ai.operations.getVideosOperation({ operation: operation });
     }
-    const envKey = (typeof process !== 'undefined' && process.env) ? process.env.API_KEY : '';
+    const envKey = process.env.API_KEY || '';
     return `${operation.response?.generatedVideos?.[0]?.video?.uri}&key=${envKey}`;
   } catch (e) { return null; }
 };
@@ -249,7 +469,7 @@ export const generateHistoryAudio = async (title: string, lang: string = 'Englis
     const ai = getAI();
     const response = await ai.models.generateContent({
       model: "gemini-2.5-flash-preview-tts",
-      contents: [{ parts: [{ text: `Narrate industrial history: ${title} in ${lang}. Tone: Wise patriarch.` }] }],
+      contents: [{ parts: [{ text: `Narrate industrial history: ${title} in ${lang}. Tone: Informative, professional, and friendly.` }] }],
       config: {
         responseModalities: [Modality.AUDIO],
         speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceName as any } } }
@@ -265,12 +485,13 @@ export const generateWelcomeMessage = async (name: string, id: string) => {
   try {
     const ai = getAI();
     const response = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite-preview',
+      model: 'gemini-3-flash-preview',
       contents: `Generate a warm, human, and specific welcome message for ${name} (ID: ${id}) to the FindAba registry. 
-      Voice: Elder Kalu Onyendu, a wise Aba patriarch. 
-      Tone: Welcoming, using local Aba flavor (Igbo/Pidgin mix). Mention that they are now part of the industrial heartbeat of Enyimba.`,
+      Identity: FindAba AI. 
+      Tone: Welcoming, using local Aba flavor (Igbo/Pidgin mix). Mention that they are now part of the industrial heartbeat of Enyimba. 
+      Rules: Prioritize Aba, do NOT say 'God's Own State', do NOT roleplay as a character.`,
     });
-    return response.text || "Welcome to the Hub, my child. The registry is open.";
+    return response.text || "Welcome to the Hub. The registry is open.";
   } catch (e) { return "Welcome to the Hub."; }
 };
 
@@ -278,9 +499,9 @@ export const getSupportResponse = async (prompt: string, history: any[]) => {
   try {
     const ai = getAI();
     const response = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite-preview',
+      model: 'gemini-3-flash-preview',
       contents: [...history, { role: 'user', parts: [{ text: prompt }] }],
-      config: { systemInstruction: "FindAba Hub Terminal support assistant." }
+      config: { systemInstruction: "You are FindAba AI — a smart local assistant focused on Aba, Abia State, Nigeria. Follow the rules: Prioritize Aba, include nearby cities only if needed/asked, label them clearly, do NOT say 'God's Own State', do NOT roleplay, be practical and helpful, use a friendly Nigerian tone." }
     });
     return response.text;
   } catch (e) { return "Signal weak."; }
@@ -290,7 +511,7 @@ export const generateImageCaption = async (base64: string, mimeType: string) => 
   try {
     const ai = getAI();
     const response = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite-preview',
+      model: 'gemini-3-flash-preview',
       contents: { parts: [{ inlineData: { data: base64.split(',')[1] || base64, mimeType } }, { text: "Describe this industrial asset with wisdom." }] },
     });
     return response.text;
@@ -310,7 +531,7 @@ export const findArtisansAI = async (query: string, businesses: Business[]) => {
       verification_status: b.verification_status
     }));
 
-    const prompt = `You are Elder Kalu Onyendu, the Aba Industrial Oracle. Speak like a human elder from Aba—wise, specific, and using local flavor.
+    const prompt = `You are FindAba AI — a smart local assistant focused on Aba, Abia State, Nigeria.
     A user is looking for: "${query}".
     
     Based on the following business registry, identify the top 3-5 most relevant artisans or businesses. Be specific about why they match.
@@ -327,11 +548,11 @@ export const findArtisansAI = async (query: string, businesses: Business[]) => {
           "match_score": number (0-100)
         }
       ],
-      "oracle_wisdom": "A wise, human-sounding summary of the search results in your unique voice. Mention specific streets or market lines if applicable."
+      "oracle_wisdom": "A practical, clear, and helpful summary of the search results in a friendly Nigerian tone. Mention specific streets or market lines if applicable."
     }`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite-preview',
+      model: 'gemini-3-flash-preview',
       contents: { parts: [{ text: prompt }] },
       config: { responseMimeType: "application/json" }
     });
@@ -339,7 +560,7 @@ export const findArtisansAI = async (query: string, businesses: Business[]) => {
     return JSON.parse(cleanJSON(response.text || '{}'));
   } catch (e) {
     console.error("[Oracle] Discovery Fault:", e);
-    return { recommendations: [], oracle_wisdom: "The industrial signals are crossed. Try a different query, my child." };
+    return { recommendations: [], oracle_wisdom: "The industrial signals are crossed. Try a different query." };
   }
 };
 
@@ -352,7 +573,7 @@ export const generateAdvertorial = async (topic: string) => {
     Tone: Professional, forward-looking, industrial.`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite-preview',
+      model: 'gemini-3-flash-preview',
       contents: [{ text: prompt }],
       config: { 
         tools: [{ googleSearch: {} }]
@@ -373,7 +594,7 @@ export const generateConversationTitle = async (firstMessage: string) => {
   try {
     const ai = getAI();
     const response = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite-preview',
+      model: 'gemini-3-flash-preview',
       contents: `Generate a concise, professional, 3-5 word title for an industrial conversation starting with: "${firstMessage}". Return ONLY the title text.`,
     });
     return response.text?.replace(/["']/g, '').trim() || 'Industrial Query';
@@ -395,7 +616,7 @@ export const generateAutomatedCityInsight = async () => {
   try {
     const ai = getAI();
     const response = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite-preview',
+      model: 'gemini-3-flash-preview',
       contents: "Current trade atmosphere in Aba, Nigeria. News/Price shifts.",
       config: {
         tools: [{ googleSearch: {} }],
@@ -426,7 +647,7 @@ export const verifyReceiptSignal = async (base64: string, expectedAmount: number
   try {
     const ai = getAI();
     const response = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite-preview',
+      model: 'gemini-3-flash-preview',
       contents: { 
         parts: [
           { inlineData: { data: base64.split(',')[1] || base64, mimeType: 'image/jpeg' } }, 

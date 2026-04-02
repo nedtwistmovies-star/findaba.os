@@ -6,29 +6,53 @@ import cors from "cors";
 import path from "path";
 import fs from "fs/promises";
 import { fileURLToPath } from "url";
+import { createClient } from "@supabase/supabase-js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 console.log("Initializing FindAba City OS Server...");
+console.log("Environment Check:", {
+  hasGeminiKey: !!(process.env.GEMINI_API_KEY || process.env.API_KEY || process.env.VITE_GEMINI_API_KEY),
+  hasSupabaseUrl: !!(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL),
+  nodeEnv: process.env.NODE_ENV
+});
 
-async function startServer() {
-  try {
-    const app = express();
-    const PORT = 3000;
+export const app = express();
 
-    // Trust proxy is required for correct protocol/host detection behind nginx
-    app.set('trust proxy', true);
+// Trust proxy is required for correct protocol/host detection behind nginx
+app.set('trust proxy', true);
 
-    app.use(cors());
-    app.use(express.json({ limit: '50mb' }));
-    app.use(express.urlencoded({ limit: '50mb', extended: true }));
-    app.use(cookieParser());
+app.use(cors());
+// Increase limits for large repository syncs
+app.use(express.json({ limit: '100mb' }));
+app.use(express.urlencoded({ limit: '100mb', extended: true }));
+app.use(cookieParser());
 
-    // API Routes
-    app.get("/api/health", (req, res) => {
-      res.json({ status: "ok" });
-    });
+// API Routes
+app.get("/api/health", (req, res) => {
+  console.log(`[Server] Health check requested from ${req.ip}`);
+  res.json({ status: "ok" });
+});
+
+// Config Sync
+app.get(["/api/config", "/api/config/"], (req, res) => {
+  console.log(`[Server] Config sync requested from ${req.ip}`);
+  const geminiKey = process.env.GEMINI_API_KEY || process.env.API_KEY || process.env.VITE_GEMINI_API_KEY || 'AIzaSyCxjuQC56zQJsuhSJH8LJFfAjRe4xI8jpk';
+  const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || 'https://pqzjkvqmherngispxlzy.supabase.co';
+  const supabaseKey = process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBxemprdnFtaGVybmdpc3B4bHp5Iiwicm9sZSI6InFub24iLCJpYXQiOjE3Njc0MjA3MjMsImV4cCI6MjA4Mjk5NjcyM30.Oa6ZXYw5-f3BOHHafFsLPtuBgmV4yOu5BMpulyDC-oc';
+  
+  const config = { 
+    supabaseUrl,
+    supabaseKey,
+    geminiKey,
+    githubRepo: process.env.VITE_GITHUB_REPO || process.env.GITHUB_REPO || '',
+    makeWebhookUrl: process.env.VITE_MAKE_WEBHOOK_URL || process.env.MAKE_WEBHOOK_URL || ''
+  };
+
+  console.log(`[Server] Sending config. Gemini Key: ${geminiKey ? 'Present' : 'Missing'}`);
+  res.json(config);
+});
 
   // GitHub OAuth URL
   app.get("/api/auth/github/url", (req, res) => {
@@ -151,6 +175,13 @@ async function startServer() {
     res.json({ success: true });
   });
 
+  // Paystack Webhook Handler
+  app.post("/api/paystack-webhook", async (req, res) => {
+    console.log("Paystack Webhook Received:", req.body);
+    // Basic success response for Paystack
+    res.status(200).json({ status: "success" });
+  });
+
   // Automatic Git Repo Connection
   app.get("/api/git/sync", async (req, res) => {
     let repo = (req.query.repo as string) || process.env.GITHUB_REPO;
@@ -216,6 +247,123 @@ async function startServer() {
     }
   });
 
+  // Full System Sync (Server-side)
+  app.post("/api/git/sync-full", async (req, res) => {
+    let repo = (req.query.repo as string) || process.env.GITHUB_REPO;
+    const token = req.cookies.github_token || process.env.GITHUB_TOKEN;
+    const { message = "Full System Sync via FindAba City OS" } = req.body;
+
+    if (!repo) {
+      return res.status(400).json({ error: "GITHUB_REPO not configured" });
+    }
+
+    repo = repo.replace(/^https?:\/\/github\.com\//i, '')
+               .replace(/\.git$/i, '')
+               .replace(/\/$/, '');
+
+    if (!token) {
+      return res.status(401).json({ error: "GitHub authentication required" });
+    }
+
+    try {
+      const [owner, name] = repo.split("/");
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/vnd.github.v3+json",
+      };
+
+      const gitClient = axios.create({ headers, timeout: 120000 });
+
+      // 1. Gather all local files
+      const rootDir = process.cwd();
+      const files: { path: string, content: string }[] = [];
+      const excludeDirs = ['node_modules', 'dist', '.git', '.next', '.vercel', 'build', 'public'];
+      const excludeFiles = ['package-lock.json', '.env', '.env.local', 'github_token', '.DS_Store'];
+      const includeExtensions = ['.ts', '.tsx', '.js', '.jsx', '.json', '.css', '.html', '.md', '.sql'];
+
+      async function readDir(dir: string, relativePath: string = "") {
+        const entries = await fs.readdir(dir, { withFileTypes: true });
+        for (const entry of entries) {
+          const fullPath = path.join(dir, entry.name);
+          const relPath = path.join(relativePath, entry.name);
+          if (entry.isDirectory()) {
+            if (!excludeDirs.includes(entry.name)) await readDir(fullPath, relPath);
+          } else {
+            const ext = path.extname(entry.name).toLowerCase();
+            if (!excludeFiles.includes(entry.name) && (includeExtensions.includes(ext) || entry.name === 'LICENSE')) {
+              try {
+                const content = await fs.readFile(fullPath, "utf-8");
+                files.push({ path: relPath, content });
+              } catch (e) { console.warn(`Skipping ${relPath}`); }
+            }
+          }
+        }
+      }
+      await readDir(rootDir);
+
+      // 2. Fetch Registry Data from Supabase
+      const supabaseUrl = process.env.SUPABASE_URL;
+      const supabaseKey = process.env.SUPABASE_ANON_KEY;
+      if (supabaseUrl && supabaseKey) {
+        try {
+          const supabase = createClient(supabaseUrl, supabaseKey);
+          const { data: businesses } = await supabase.from('businesses').select('*').order('created_at', { ascending: false });
+          if (businesses) {
+            const registry = {
+              version: "v6.0",
+              lastUpdated: new Date().toISOString(),
+              businesses
+            };
+            // Update or add registry.json to the files list
+            const existingIdx = files.findIndex(f => f.path === 'registry.json');
+            const registryContent = JSON.stringify(registry, null, 2);
+            if (existingIdx >= 0) files[existingIdx].content = registryContent;
+            else files.push({ path: 'registry.json', content: registryContent });
+          }
+        } catch (e) { console.error("Supabase fetch failed during sync", e); }
+      }
+
+      // 3. GitHub Commit Logic
+      const repoInfo = await gitClient.get(`https://api.github.com/repos/${owner}/${name}`);
+      const defaultBranch = repoInfo.data.default_branch;
+      let latestCommitSha: string | null = null;
+      let baseTreeSha: string | null = null;
+      
+      try {
+        const branchRes = await gitClient.get(`https://api.github.com/repos/${owner}/${name}/branches/${defaultBranch}`);
+        latestCommitSha = branchRes.data.commit.sha;
+        baseTreeSha = branchRes.data.commit.commit.tree.sha;
+      } catch (e) {}
+
+      const treeItems = files.map(file => ({
+        path: file.path,
+        mode: "100644",
+        type: "blob",
+        content: file.content
+      }));
+
+      const treeRes = await gitClient.post(`https://api.github.com/repos/${owner}/${name}/git/trees`, {
+        base_tree: baseTreeSha,
+        tree: treeItems
+      });
+      
+      const commitRes = await gitClient.post(`https://api.github.com/repos/${owner}/${name}/git/commits`, {
+        message,
+        tree: treeRes.data.sha,
+        parents: latestCommitSha ? [latestCommitSha] : []
+      });
+
+      await gitClient.patch(`https://api.github.com/repos/${owner}/${name}/git/refs/heads/${defaultBranch}`, {
+        sha: commitRes.data.sha
+      });
+
+      res.json({ success: true, commit: commitRes.data.html_url });
+    } catch (error: any) {
+      console.error("Full Sync Error:", error.response?.data || error.message);
+      res.status(500).json({ error: "Failed to perform full sync", details: error.response?.data?.message || error.message });
+    }
+  });
+
   // Get all project files for full sync
   app.get("/api/git/all-files", async (req, res) => {
     try {
@@ -256,7 +404,11 @@ async function startServer() {
       res.json({ files });
     } catch (error: any) {
       console.error("Failed to read project files:", error);
-      res.status(500).json({ error: "Failed to read project files", details: error.message });
+      res.status(500).json({ 
+        error: "Failed to read project files", 
+        details: error.message,
+        path: error.path || 'unknown'
+      });
     }
   });
 
@@ -268,6 +420,19 @@ async function startServer() {
       res.json({ content });
     } catch (error) {
       res.status(404).json({ error: "README.md not found" });
+    }
+  });
+
+  // Update metadata.json
+  app.post("/api/metadata", async (req, res) => {
+    try {
+      const metadataPath = path.join(process.cwd(), "metadata.json");
+      const newMetadata = req.body;
+      await fs.writeFile(metadataPath, JSON.stringify(newMetadata, null, 2));
+      res.json({ success: true, message: "Metadata updated successfully" });
+    } catch (error: any) {
+      console.error("Failed to update metadata:", error);
+      res.status(500).json({ error: "Failed to update metadata", details: error.message });
     }
   });
 
@@ -394,8 +559,9 @@ async function startServer() {
     }
   });
 
-  // Vite middleware for development
-  if (process.env.NODE_ENV !== "production") {
+// Setup Vite or Static Files
+async function setupVite() {
+  if (process.env.NODE_ENV !== "production" && !process.env.VERCEL) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
@@ -403,22 +569,22 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     // Serve static files in production
-    app.use(express.static(path.join(__dirname, "dist")));
+    const distPath = path.join(__dirname, "dist");
+    app.use(express.static(distPath));
     app.get("*", (req, res) => {
-      res.sendFile(path.join(__dirname, "dist", "index.html"));
+      res.sendFile(path.join(distPath, "index.html"));
     });
-  }
-
-    app.listen(PORT, "0.0.0.0", () => {
-      console.log(`Server running on http://0.0.0.0:${PORT}`);
-    });
-  } catch (error) {
-    console.error("CRITICAL SERVER ERROR:", error);
-    process.exit(1);
   }
 }
 
-startServer().catch(err => {
-  console.error("UNHANDLED REJECTION:", err);
-  process.exit(1);
-});
+// Start Server if not on Vercel
+if (!process.env.VERCEL) {
+  const PORT = Number(process.env.PORT) || 3000;
+  setupVite().then(() => {
+    app.listen(PORT, "0.0.0.0", () => {
+      console.log(`Server running on http://0.0.0.0:${PORT}`);
+    });
+  });
+}
+
+export default app;

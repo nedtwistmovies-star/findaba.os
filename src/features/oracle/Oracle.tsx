@@ -1,14 +1,15 @@
 
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   Send, X, Globe, ChevronDown, ChevronUp, 
   Plus, Zap, Image as ImageIcon, Code, Play, PanelRight,
-  Activity, Sparkles, Loader2, Search, Camera, Smartphone, Info, AlertTriangle,
+  Activity, Sparkles, Loader2, Search, Camera, Smartphone, Info, AlertTriangle, Settings,
   Menu, SquarePen, Share, MoreHorizontal, ArrowDown, Mic, AudioLines,
   Trash2, ArrowLeft, RefreshCcw, Paperclip, ArrowUp
 } from 'lucide-react';
-import { getOracleStream as askOracle, getSupportResponse, generateConversationTitle } from '../../services/geminiService';
+import { getOracleStream as askOracle, getSupportResponse, generateConversationTitle, syncGeminiConfig } from '../../services/geminiService';
 import IndustrialButton from '../../components/IndustrialButton';
+import { useToast } from '../../providers/ToastProvider';
 
 interface OracleMessage {
   id: string;
@@ -36,7 +37,8 @@ interface VoiceSettings {
 const STORAGE_KEY = 'findaba_oracle_conversations_v6';
 const VOICE_STORAGE_KEY = 'findaba_oracle_voice_settings_v1';
 
-const Oracle: React.FC<any> = ({ catalog, onBack, oracleAvatar }) => {
+const Oracle = ({ catalog, onBack, oracleAvatar, setView }: any) => {
+  const { addToast } = useToast();
   const [conversations, setConversations] = useState<Conversation[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
@@ -60,6 +62,60 @@ const Oracle: React.FC<any> = ({ catalog, onBack, oracleAvatar }) => {
   });
 
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+  const [signalLocked, setSignalLocked] = useState(true);
+  const [isReconnecting, setIsReconnecting] = useState(false);
+
+  const saveConversations = (newConvs: Conversation[]) => {
+    setConversations(newConvs);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(newConvs));
+  };
+
+  const handleNewChat = () => {
+    const newId = `conv-${Date.now()}`;
+    const newConv: Conversation = {
+      id: newId,
+      title: 'New Signal',
+      messages: [],
+      lastUpdated: new Date().toISOString()
+    };
+    saveConversations([newConv, ...conversations]);
+    setCurrentConvId(newId);
+    setIsSidebarOpen(false);
+  };
+
+  const handleDeleteConversation = (id: string) => {
+    const filtered = conversations.filter(c => c.id !== id);
+    saveConversations(filtered);
+    if (currentConvId === id) {
+      setCurrentConvId(filtered.length > 0 ? filtered[0].id : null);
+    }
+  };
+
+  const handleRenameConversation = (id: string, newTitle: string) => {
+    const updated = conversations.map(c => c.id === id ? { ...c, title: newTitle } : c);
+    saveConversations(updated);
+  };
+
+  const switchToOpenRouter = () => {
+    localStorage.setItem('findaba_primary_ai', 'openrouter');
+    addToast("Primary Signal switched to OpenRouter Relay.", "info");
+    setErrorNode(null);
+    setIsQuotaError(false);
+  };
+
+  useEffect(() => {
+    const checkSignal = async () => {
+      const synced = await syncGeminiConfig();
+      const { checkDatabaseHealth } = await import('../../services/supabaseService');
+      const health = await checkDatabaseHealth();
+      setSignalLocked(synced && health.status === 'healthy');
+    };
+    checkSignal();
+    
+    // Periodically check signal health
+    const interval = setInterval(checkSignal, 15000);
+    return () => clearInterval(interval);
+  }, []);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [isRefining, setIsRefining] = useState(false);
@@ -72,6 +128,13 @@ const Oracle: React.FC<any> = ({ catalog, onBack, oracleAvatar }) => {
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [showOptionsMenu, setShowOptionsMenu] = useState(false);
   const [showVoiceSettings, setShowVoiceSettings] = useState(false);
+  const [showOracleSetup, setShowOracleSetup] = useState(false);
+  const [currentTime, setCurrentTime] = useState(new Date());
+
+  useEffect(() => {
+    const timer = setInterval(() => setCurrentTime(new Date()), 1000);
+    return () => clearInterval(timer);
+  }, []);
   
   const scrollRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -80,6 +143,12 @@ const Oracle: React.FC<any> = ({ catalog, onBack, oracleAvatar }) => {
 
   const currentConversation = conversations.find(c => c.id === currentConvId);
   const messages = currentConversation?.messages || [];
+
+  useEffect(() => {
+    syncGeminiConfig().then(synced => {
+      if (synced) setSignalLocked(true);
+    });
+  }, []);
 
   useEffect(() => {
     if (conversations.length > 0) {
@@ -169,10 +238,20 @@ const Oracle: React.FC<any> = ({ catalog, onBack, oracleAvatar }) => {
     setInput(random);
   };
 
-  const handleSend = async (txt?: string) => {
+  const handleSend = async (txt?: string, isRetry = false) => {
     const val = (txt || input).trim();
-    if (!val && !pendingImage || loading) return;
+    if (!val && !pendingImage || (loading && !isRetry)) return;
     
+    if (isRetry) setIsReconnecting(true);
+    setErrorNode(null);
+    setIsQuotaError(false);
+    setLoading(true);
+
+    if (isRetry) {
+      // Artificial delay for better UX feedback during reconnection
+      await new Promise(resolve => setTimeout(resolve, 800));
+    }
+
     let activeConvId = currentConvId;
     if (!activeConvId) {
       const newId = `conv-${Date.now()}`;
@@ -187,37 +266,38 @@ const Oracle: React.FC<any> = ({ catalog, onBack, oracleAvatar }) => {
       activeConvId = newId;
     }
 
-    setInput('');
-    setErrorNode(null);
-    setIsQuotaError(false);
-    
-    const userMsg: OracleMessage = { 
-      id: `u-${Date.now()}`, 
-      role: 'user', 
-      text: val || (pendingImage ? "Audit this hardware node spec." : ""), 
-      imageData: pendingImage || undefined,
-      timestamp: new Date().toISOString() 
-    };
-    
-    setConversations(prev => prev.map(c => {
-      if (c.id === activeConvId) {
-        const newMessages = [...c.messages, userMsg];
-        return { 
-          ...c, 
-          messages: newMessages, 
-          title: c.title === 'New Conversation' ? val.slice(0, 30) : c.title,
-          lastUpdated: new Date().toISOString() 
-        };
-      }
-      return c;
-    }));
+    if (!isRetry) {
+      const userMsg: OracleMessage = { 
+        id: `u-${Date.now()}`, 
+        role: 'user', 
+        text: val || (pendingImage ? "Audit this hardware node spec." : ""), 
+        imageData: pendingImage || undefined,
+        timestamp: new Date().toISOString() 
+      };
+      
+      setConversations(prev => prev.map(c => {
+        if (c.id === activeConvId) {
+          const newMessages = [...c.messages, userMsg];
+          return { 
+            ...c, 
+            messages: newMessages, 
+            title: c.title === 'New Conversation' ? val.slice(0, 30) : c.title,
+            lastUpdated: new Date().toISOString() 
+          };
+        }
+        return c;
+      }));
+      setInput('');
+    }
 
-    setLoading(true);
     const imgToSend = pendingImage;
-    setPendingImage(null);
+    if (!isRetry) setPendingImage(null);
     
     try {
-      const history = messages.slice(-8).map(m => ({ 
+      const targetConv = conversations.find(c => c.id === activeConvId);
+      const currentMessages = targetConv?.messages || [];
+      
+      const history = currentMessages.slice(-8).map(m => ({ 
         role: m.role, 
         parts: [{ text: m.text }] 
       }));
@@ -244,7 +324,6 @@ const Oracle: React.FC<any> = ({ catalog, onBack, oracleAvatar }) => {
       }));
 
       // Auto-titling for new conversations
-      const targetConv = conversations.find(c => c.id === activeConvId);
       if (targetConv && targetConv.title === 'New Conversation') {
         generateConversationTitle(val).then(newTitle => {
           renameConversation(activeConvId!, newTitle);
@@ -254,11 +333,14 @@ const Oracle: React.FC<any> = ({ catalog, onBack, oracleAvatar }) => {
       if (res.thoughtProcess) setShowThinkingId(modelMsg.id);
     } catch (e: any) {
       console.error("Oracle Fault:", e);
-      const isQuota = e.message?.toLowerCase().includes("congestion") || e.message?.includes("429");
+      const msg = e.message || "INSTITUTIONAL SIGNAL LOST. THE ORACLE IS RECALIBRATING.";
+      const isQuota = msg.toLowerCase().includes("congestion") || msg.includes("429") || msg.toLowerCase().includes("quota") || msg.toLowerCase().includes("overloaded");
+      
       setIsQuotaError(isQuota);
-      setErrorNode(isQuota ? "MARKET CONGESTION: THE REGISTRY IS OVERLOADED." : "INSTITUTIONAL SIGNAL LOST. THE ORACLE IS RECALIBRATING.");
+      setErrorNode(msg);
     } finally { 
       setLoading(false); 
+      setIsReconnecting(false);
     }
   };
 
@@ -380,9 +462,23 @@ const Oracle: React.FC<any> = ({ catalog, onBack, oracleAvatar }) => {
         </div>
 
         <div className="flex items-center gap-1 cursor-pointer group px-4 py-2 hover:bg-white/5 rounded-2xl transition-all border border-transparent hover:border-white/5">
-          <span className="text-[15px] font-black uppercase tracking-widest text-white/90 flex items-center gap-3">
-            Elder Kalu Onyendu 4.0 <ChevronDown size={14} className="opacity-40" />
-          </span>
+          <div className="flex flex-col items-center">
+            <div className="flex items-center gap-3">
+              <div className={`w-2 h-2 rounded-full ${signalLocked ? 'bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.6)]' : 'bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.6)] animate-pulse'}`} />
+              <span className="text-[15px] font-black uppercase tracking-widest text-white/90 flex items-center gap-3">
+                FindAba AI v6.0 <ChevronDown size={14} className="opacity-40" />
+              </span>
+            </div>
+            <div className="flex items-center gap-2 mt-1 opacity-40">
+              <span className="text-[9px] font-black uppercase tracking-[0.2em]">
+                {currentTime.toLocaleDateString('en-US', { weekday: 'short', day: 'numeric', month: 'short' })}
+              </span>
+              <div className="w-1 h-1 bg-white/20 rounded-full" />
+              <span className="text-[9px] font-black uppercase tracking-widest">
+                {currentTime.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })}
+              </span>
+            </div>
+          </div>
         </div>
 
         <div className="flex items-center gap-1 relative">
@@ -505,11 +601,11 @@ const Oracle: React.FC<any> = ({ catalog, onBack, oracleAvatar }) => {
           {messages.length === 0 && (
             <div className="h-[60vh] flex flex-col items-center justify-center space-y-6 select-none">
               <div className="w-16 h-16 rounded-full overflow-hidden border-2 border-aba-gold shadow-[0_0_30px_rgba(255,215,0,0.3)]">
-                <img src={oracleAvatar} className="w-full h-full object-cover" alt="Elder Kalu Onyendu" />
+                <img src={oracleAvatar} className="w-full h-full object-cover" alt="FindAba AI" />
               </div>
               <div className="text-center space-y-1">
                 <h2 className="text-2xl font-bold tracking-tight">How can I help you today?</h2>
-                <p className="text-sm text-white/40 font-medium">Query the City Oracle of Enyimba City</p>
+                <p className="text-sm text-white/40 font-medium">Query the FindAba AI Assistant</p>
               </div>
             </div>
           )}
@@ -534,7 +630,7 @@ const Oracle: React.FC<any> = ({ catalog, onBack, oracleAvatar }) => {
               {m.role === 'model' && (
                 <div className="flex gap-4 group">
                   <div className="w-10 h-10 rounded-full overflow-hidden border border-aba-gold/30 shrink-0 mt-1 shadow-[0_0_15px_rgba(255,215,0,0.2)]">
-                    <img src={oracleAvatar} className="w-full h-full object-cover" alt="Elder Kalu Onyendu" />
+                    <img src={oracleAvatar} className="w-full h-full object-cover" alt="FindAba AI" />
                   </div>
                   <div className="flex-1 space-y-4 overflow-hidden">
                     {m.thoughtProcess && (
@@ -578,7 +674,7 @@ const Oracle: React.FC<any> = ({ catalog, onBack, oracleAvatar }) => {
           {loading && (
             <div className="flex gap-4 animate-pulse">
               <div className="w-10 h-10 rounded-full overflow-hidden border border-aba-gold/30 shrink-0">
-                <img src={oracleAvatar} className="w-full h-full object-cover opacity-50" alt="Elder Kalu Onyendu" />
+                <img src={oracleAvatar} className="w-full h-full object-cover opacity-50" alt="FindAba AI" />
               </div>
               <div className="flex items-center gap-3 text-aba-gold">
                 <div className="flex gap-1">
@@ -602,15 +698,51 @@ const Oracle: React.FC<any> = ({ catalog, onBack, oracleAvatar }) => {
                   <p className="text-sm font-bold text-white/90">{errorNode}</p>
                 </div>
               </div>
-              <IndustrialButton 
-                variant={isQuotaError ? 'primary' : 'danger'} 
-                size="md" 
-                icon={RefreshCcw} 
-                onClick={() => handleSend(messages[messages.length-1]?.text)}
-                fullWidth
-              >
-                Reconnect Signal
-              </IndustrialButton>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <IndustrialButton 
+                  variant={isQuotaError ? 'primary' : 'danger'} 
+                  size="md" 
+                  icon={isReconnecting ? Loader2 : RefreshCcw} 
+                  loading={isReconnecting}
+                  onClick={async () => {
+                    setIsReconnecting(true);
+                    await syncGeminiConfig();
+                    const lastUserMsg = [...messages].reverse().find(m => m.role === 'user');
+                    handleSend(lastUserMsg?.text || input, true);
+                    setIsReconnecting(false);
+                  }}
+                  fullWidth
+                >
+                  {isReconnecting ? 'Reconnecting...' : 'Reconnect Signal'}
+                </IndustrialButton>
+                <IndustrialButton 
+                  variant="secondary" 
+                  size="md" 
+                  icon={Zap} 
+                  onClick={switchToOpenRouter}
+                  fullWidth
+                >
+                  Switch to OpenRouter
+                </IndustrialButton>
+                <IndustrialButton 
+                  variant="secondary" 
+                  size="md" 
+                  icon={Settings} 
+                  onClick={() => setView('admin')}
+                  fullWidth
+                >
+                  Admin Console
+                </IndustrialButton>
+                <IndustrialButton 
+                  variant="secondary" 
+                  size="md" 
+                  icon={ArrowLeft} 
+                  onClick={onBack}
+                  fullWidth
+                >
+                  Return to Hub
+                </IndustrialButton>
+              </div>
             </div>
           )}
         </div>
@@ -668,7 +800,7 @@ const Oracle: React.FC<any> = ({ catalog, onBack, oracleAvatar }) => {
                   e.target.style.height = e.target.scrollHeight + 'px';
                 }} 
                 onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSend(); } }}
-                placeholder="Message Elder Kalu Onyendu..."
+                placeholder="Message FindAba AI..."
                 className="flex-1 bg-transparent border-none outline-none py-4 px-2 text-[15px] text-white placeholder:text-white/20 resize-none max-h-48 scrollbar-hide"
                 rows={1}
                 disabled={loading || isRefining}
@@ -692,7 +824,7 @@ const Oracle: React.FC<any> = ({ catalog, onBack, oracleAvatar }) => {
             </div>
           </div>
           <p className="text-[10px] text-center mt-4 text-white/20 font-black uppercase tracking-[0.2em]">
-            Institutional Oracle Node • FindAba City OS v4.0
+            Institutional Oracle Node • FindAba City OS v6.0
           </p>
         </div>
       </footer>

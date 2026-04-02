@@ -31,6 +31,8 @@ import {
   Users,
   MessageSquare,
   BarChart3,
+  Github,
+  Save,
 } from "lucide-react";
 import {
   fetchPlatformConfig,
@@ -55,6 +57,127 @@ import StatCard from "../../components/StatCard";
 import SectionHeader from "../../components/SectionHeader";
 import IndustrialButton from "../../components/IndustrialButton";
 import { BentoGrid, BentoItem } from "../../components/BentoGrid";
+import { GitHubSync } from "../../components/GitHubSync";
+
+const MetadataEditor: React.FC = () => {
+  const { addToast } = useToast();
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [metadata, setMetadata] = useState<any>(null);
+
+  useEffect(() => {
+    fetch('/metadata.json')
+      .then(res => res.json())
+      .then(data => {
+        setMetadata(data);
+        setLoading(false);
+      })
+      .catch(err => {
+        console.error("Failed to load metadata:", err);
+        setLoading(false);
+      });
+  }, []);
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      const response = await fetch('/api/metadata', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(metadata)
+      });
+      if (response.ok) {
+        addToast("Metadata Updated Successfully", "success");
+      } else {
+        addToast("Failed to Update Metadata", "error");
+      }
+    } catch (err) {
+      addToast("Network Error during Metadata Update", "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (loading) return <div className="p-20 text-center animate-pulse text-aba-gold">Loading Metadata...</div>;
+  if (!metadata) return <div className="p-20 text-center text-red-500">Failed to load metadata.json</div>;
+
+  return (
+    <div className="bg-white/5 p-10 rounded-[3rem] border border-white/5 space-y-8">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+        <div className="space-y-4">
+          <label className="text-[10px] font-black uppercase text-white/40 tracking-widest ml-4">Application Name</label>
+          <input 
+            type="text" 
+            value={metadata.name || ''} 
+            onChange={e => setMetadata({...metadata, name: e.target.value})}
+            className="w-full bg-black/40 border border-white/10 p-6 rounded-3xl outline-none focus:border-aba-gold transition-all text-xs font-bold"
+          />
+        </div>
+        <div className="space-y-4">
+          <label className="text-[10px] font-black uppercase text-white/40 tracking-widest ml-4">Short Name</label>
+          <input 
+            type="text" 
+            value={metadata.short_name || ''} 
+            onChange={e => setMetadata({...metadata, short_name: e.target.value})}
+            className="w-full bg-black/40 border border-white/10 p-6 rounded-3xl outline-none focus:border-aba-gold transition-all text-xs font-bold"
+          />
+        </div>
+      </div>
+
+      <div className="space-y-4">
+        <label className="text-[10px] font-black uppercase text-white/40 tracking-widest ml-4">Application Description</label>
+        <textarea 
+          rows={5}
+          value={metadata.description || ''} 
+          onChange={e => setMetadata({...metadata, description: e.target.value})}
+          className="w-full bg-black/40 border border-white/10 p-8 rounded-[2.5rem] outline-none focus:border-aba-gold transition-all text-xs font-medium leading-relaxed resize-none"
+        />
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+        <div className="space-y-4">
+          <label className="text-[10px] font-black uppercase text-white/40 tracking-widest ml-4">Contact Email</label>
+          <input 
+            type="email" 
+            value={metadata.contact_email || ''} 
+            onChange={e => setMetadata({...metadata, contact_email: e.target.value})}
+            className="w-full bg-black/40 border border-white/10 p-6 rounded-3xl outline-none focus:border-aba-gold transition-all text-xs font-mono"
+          />
+        </div>
+        <div className="space-y-4">
+          <label className="text-[10px] font-black uppercase text-white/40 tracking-widest ml-4">Theme Color</label>
+          <div className="flex gap-4">
+            <input 
+              type="color" 
+              value={metadata.theme_color || '#020617'} 
+              onChange={e => setMetadata({...metadata, theme_color: e.target.value})}
+              className="w-16 h-16 bg-black/40 border border-white/10 rounded-2xl outline-none cursor-pointer"
+            />
+            <input 
+              type="text" 
+              value={metadata.theme_color || ''} 
+              onChange={e => setMetadata({...metadata, theme_color: e.target.value})}
+              className="flex-1 bg-black/40 border border-white/10 p-6 rounded-3xl outline-none focus:border-aba-gold transition-all text-xs font-mono"
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="pt-8">
+        <IndustrialButton 
+          variant="primary" 
+          size="lg" 
+          icon={saving ? Loader2 : Save} 
+          loading={saving}
+          onClick={handleSave}
+          fullWidth
+        >
+          Commit Metadata Changes
+        </IndustrialButton>
+      </div>
+    </div>
+  );
+};
 
 const Admin: React.FC<any> = ({ setView, userRole, userEmail }) => {
   const { addToast } = useToast();
@@ -79,6 +202,8 @@ const Admin: React.FC<any> = ({ setView, userRole, userEmail }) => {
     | "supabase"
     | "verification"
     | "users"
+    | "infrastructure"
+    | "metadata"
   >("overview");
   const [loading, setLoading] = useState(false);
   const [platformConfig, setPlatformConfig] = useState<PlatformConfig | null>(
@@ -144,11 +269,13 @@ const Admin: React.FC<any> = ({ setView, userRole, userEmail }) => {
 
   const handleDbReconnect = async () => {
     setLoading(true);
-    const client = reconnectRegistry(dbConfig.url, dbConfig.key);
-    if (client) {
+    const healthy = await reconnectRegistry(dbConfig.url, dbConfig.key);
+    if (healthy) {
       const health = await checkDatabaseHealth(dbConfig.url, dbConfig.key);
       setDbHealth(health);
       if (health.status === "healthy") refreshAllData();
+    } else {
+      setDbHealth({ status: 'unhealthy', message: 'Signal Sync Failed: Check URL and Key.' });
     }
     setLoading(false);
   };
@@ -195,6 +322,13 @@ const Admin: React.FC<any> = ({ setView, userRole, userEmail }) => {
         )}
       </div>
     );
+
+  const currentHostname = window.location.hostname;
+  const isApexDomain = currentHostname === "findaba.com.ng";
+  const isWwwDomain = currentHostname === "www.findaba.com.ng";
+  const isVercelDomain = currentHostname.endsWith(".vercel.app");
+  const isProductionVercel = currentHostname === "findabaos-six.vercel.app";
+  const isCustomDomainActive = isApexDomain || isWwwDomain;
 
   return (
     <div className="flex-1 bg-[#020617] flex flex-col text-white animate-fade-in font-sans h-full overflow-hidden">
@@ -247,6 +381,16 @@ const Admin: React.FC<any> = ({ setView, userRole, userEmail }) => {
           { id: "signals", label: "Signals", icon: <Zap size={16} /> },
           { id: "settlement", label: "Settlement", icon: <Landmark size={16} /> },
           { id: "users", label: "Users", icon: <Users size={16} /> },
+          {
+            id: "infrastructure",
+            label: "Infrastructure",
+            icon: <Globe size={16} />,
+          },
+          {
+            id: "metadata",
+            label: "Metadata",
+            icon: <Settings size={16} />,
+          },
           {
             id: "supabase",
             label: "Signal Registry",
@@ -322,7 +466,7 @@ const Admin: React.FC<any> = ({ setView, userRole, userEmail }) => {
                       <span className="text-[10px] font-black uppercase tracking-widest text-aba-green">Active</span>
                     </div>
                     <div className="flex items-center justify-between py-4 border-b border-white/5">
-                      <span className="text-[10px] font-black uppercase text-white/40 tracking-widest">AI Oracle (Elder Kalu)</span>
+                      <span className="text-[10px] font-black uppercase text-white/40 tracking-widest">FindAba AI</span>
                       <span className="text-[10px] font-black uppercase tracking-widest text-aba-gold">Synchronized</span>
                     </div>
                   </div>
@@ -330,22 +474,36 @@ const Admin: React.FC<any> = ({ setView, userRole, userEmail }) => {
 
                 <div className="bg-white/5 p-10 rounded-[3rem] border border-white/5 space-y-8">
                   <h4 className="text-xl font-black uppercase tracking-tight flex items-center gap-4">
-                    <TrendingUp className="text-aba-gold" /> Quick Actions
+                    <Github className="text-aba-gold" /> Code Synchronization
                   </h4>
-                  <div className="grid grid-cols-2 gap-4">
-                    <IndustrialButton variant="secondary" size="md" icon={RefreshCcw} onClick={refreshAllData} fullWidth>
-                      Sync Registry
-                    </IndustrialButton>
-                    <IndustrialButton variant="secondary" size="md" icon={Zap} onClick={() => setActiveTab('signals')} fullWidth>
-                      View Signals
-                    </IndustrialButton>
-                    <IndustrialButton variant="secondary" size="md" icon={Shield} onClick={() => setActiveTab('verification')} fullWidth>
-                      Audit Queue
-                    </IndustrialButton>
-                    <IndustrialButton variant="secondary" size="md" icon={Settings} onClick={() => setActiveTab('supabase')} fullWidth>
-                      Node Config
-                    </IndustrialButton>
+                  <div className="space-y-6">
+                    <p className="text-[10px] font-bold text-white/40 uppercase leading-relaxed tracking-widest">
+                      Synchronize your local development environment with your GitHub repository.
+                    </p>
+                    <div className="p-6 bg-black/40 rounded-3xl border border-white/5">
+                      <GitHubSync />
+                    </div>
                   </div>
+                </div>
+              </div>
+
+              <div className="bg-white/5 p-10 rounded-[3rem] border border-white/5 space-y-8">
+                <h4 className="text-xl font-black uppercase tracking-tight flex items-center gap-4">
+                  <TrendingUp className="text-aba-gold" /> Quick Actions
+                </h4>
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                  <IndustrialButton variant="secondary" size="md" icon={RefreshCcw} onClick={refreshAllData} fullWidth>
+                    Sync Registry
+                  </IndustrialButton>
+                  <IndustrialButton variant="secondary" size="md" icon={Zap} onClick={() => setActiveTab('signals')} fullWidth>
+                    View Signals
+                  </IndustrialButton>
+                  <IndustrialButton variant="secondary" size="md" icon={Shield} onClick={() => setActiveTab('verification')} fullWidth>
+                    Audit Queue
+                  </IndustrialButton>
+                  <IndustrialButton variant="secondary" size="md" icon={Settings} onClick={() => setActiveTab('supabase')} fullWidth>
+                    Node Config
+                  </IndustrialButton>
                 </div>
               </div>
             </div>
@@ -372,7 +530,7 @@ const Admin: React.FC<any> = ({ setView, userRole, userEmail }) => {
                         }
                       />
                       <ImageUpload
-                        label="Oracle Avatar (Elder Kalu)"
+                        label="Oracle Avatar (FindAba AI)"
                         currentImage={platformConfig.oracle_avatar}
                         onUpload={(url: string) =>
                           updatePlatformConfig({ oracle_avatar: url }).then(
@@ -521,6 +679,274 @@ const Admin: React.FC<any> = ({ setView, userRole, userEmail }) => {
                   Registry Identity Node Not Initialized.
                 </div>
               )}
+            </div>
+          )}
+
+          {activeTab === "metadata" && (
+            <div className="animate-slide-up space-y-12">
+              <SectionHeader 
+                title="Platform Metadata" 
+                subtitle="Configure application name, description and global settings"
+                icon={Settings}
+              />
+              
+              <MetadataEditor />
+            </div>
+          )}
+
+          {activeTab === "infrastructure" && (
+            <div className="animate-slide-up space-y-12">
+              <SectionHeader 
+                title="Industrial Infrastructure" 
+                subtitle="Domain configuration and global node propagation"
+                icon={Globe}
+              />
+
+              {/* Signal Configuration */}
+              <div className="bg-white/5 p-8 sm:p-12 rounded-[3rem] border border-white/5 space-y-10">
+                <SectionHeader 
+                  title="Signal Configuration" 
+                  subtitle="Industrial AI Registry Key (Gemini API)"
+                  icon={Zap}
+                />
+                
+                <div className="space-y-6">
+                  <div className="space-y-4">
+                    <label className="text-[10px] font-black uppercase text-white/40 tracking-widest ml-1">Primary AI Provider</label>
+                    <div className="flex gap-4">
+                      <select 
+                        defaultValue={localStorage.getItem('findaba_primary_ai') || 'gemini'}
+                        onChange={(e) => {
+                          localStorage.setItem('findaba_primary_ai', e.target.value);
+                          addToast(`Primary AI set to ${e.target.value.toUpperCase()}`, "success");
+                        }}
+                        className="flex-1 bg-white/5 border border-white/10 rounded-2xl py-4 px-6 text-xs font-bold text-white outline-none focus:border-aba-gold/50 transition-all"
+                      >
+                        <option value="gemini" className="bg-aba-dark">Google Gemini (Native)</option>
+                        <option value="openrouter" className="bg-aba-dark">OpenRouter (External Relay)</option>
+                      </select>
+                    </div>
+                    <p className="text-[9px] font-bold text-white/20 uppercase leading-relaxed tracking-widest">
+                      Choose the primary AI engine for the Oracle.
+                    </p>
+                  </div>
+
+                  <div className="space-y-4">
+                    <label className="text-[10px] font-black uppercase text-white/40 tracking-widest ml-1">Gemini API Key</label>
+                    <div className="flex gap-4">
+                      <input 
+                        type="password"
+                        defaultValue={localStorage.getItem('findaba_gemini_key') || ''}
+                        placeholder="AIzaSy..."
+                        className="flex-1 bg-white/5 border border-white/10 rounded-2xl py-4 px-6 text-xs font-bold text-white outline-none focus:border-aba-gold/50 transition-all"
+                        onBlur={(e) => {
+                          const val = e.target.value.trim();
+                          if (val) {
+                            localStorage.setItem('findaba_gemini_key', val);
+                            addToast("Signal Key Updated. Refreshing Node...", "success");
+                            setTimeout(() => window.location.reload(), 1500);
+                          }
+                        }}
+                      />
+                      <IndustrialButton 
+                        variant="secondary" 
+                        size="md" 
+                        icon={Trash2}
+                        onClick={() => {
+                          localStorage.removeItem('findaba_gemini_key');
+                          addToast("Signal Key Purged", "info");
+                          setTimeout(() => window.location.reload(), 1500);
+                        }}
+                      >
+                        Purge
+                      </IndustrialButton>
+                    </div>
+                    <p className="text-[9px] font-bold text-white/20 uppercase leading-relaxed tracking-widest">
+                      This key is used for the Oracle AI, Image Generation, and Industrial Video features.
+                    </p>
+                  </div>
+
+                  <div className="space-y-4">
+                    <label className="text-[10px] font-black uppercase text-white/40 tracking-widest ml-1">OpenRouter API Key (Alternative)</label>
+                    <div className="flex gap-4">
+                      <input 
+                        type="password"
+                        defaultValue={localStorage.getItem('findaba_openrouter_key') || ''}
+                        placeholder="sk-or-v1-..."
+                        className="flex-1 bg-white/5 border border-white/10 rounded-2xl py-4 px-6 text-xs font-bold text-white outline-none focus:border-aba-gold/50 transition-all"
+                        onBlur={(e) => {
+                          const val = e.target.value.trim();
+                          if (val) {
+                            localStorage.setItem('findaba_openrouter_key', val);
+                            addToast("OpenRouter Signal Key Updated.", "success");
+                          }
+                        }}
+                      />
+                      <IndustrialButton 
+                        variant="secondary" 
+                        size="md" 
+                        icon={Trash2}
+                        onClick={() => {
+                          localStorage.removeItem('findaba_openrouter_key');
+                          addToast("OpenRouter Signal Key Purged", "info");
+                        }}
+                      >
+                        Purge
+                      </IndustrialButton>
+                    </div>
+                    <p className="text-[9px] font-bold text-white/20 uppercase leading-relaxed tracking-widest">
+                      Use OpenRouter to access alternative AI models.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-12">
+                <div className="bg-white/5 p-10 rounded-[3rem] border border-white/5 space-y-8">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xl font-black uppercase tracking-tight flex items-center gap-4">
+                      <Globe className="text-aba-gold" /> Domain Configuration
+                    </h4>
+                    <div className={`px-3 py-1 rounded-full flex items-center gap-2 ${isCustomDomainActive ? 'bg-aba-green/10 border border-aba-green/20' : 'bg-red-500/10 border border-red-500/20'}`}>
+                      <div className={`w-1.5 h-1.5 rounded-full ${isCustomDomainActive ? 'bg-aba-green' : 'bg-red-500 animate-pulse'}`} />
+                      <span className={`text-[8px] font-black uppercase tracking-widest ${isCustomDomainActive ? 'text-aba-green' : 'text-red-500'}`}>
+                        {isCustomDomainActive ? 'Domain Active' : 'DNS Update Required'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <p className="text-[10px] font-bold text-white/40 uppercase leading-relaxed tracking-widest">
+                    To connect your custom domain to the FindAba OS network, you must update your DNS records at your domain registrar (e.g., Namecheap, GoDaddy, Whogohost).
+                  </p>
+
+                  <div className="space-y-6">
+                    <div className="p-6 bg-black/40 rounded-3xl border border-white/5 space-y-4">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-black uppercase text-aba-gold tracking-widest">Apex Domain</span>
+                        <span className="text-[10px] font-mono text-white/40">findaba.com.ng</span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-4 text-[10px] font-black uppercase tracking-widest">
+                        <div className="space-y-1">
+                          <p className="text-white/20">Type</p>
+                          <p className="text-white">A</p>
+                        </div>
+                        <div className="space-y-1">
+                          <p className="text-white/20">Name</p>
+                          <p className="text-white">@</p>
+                        </div>
+                        <div className="space-y-1">
+                          <p className="text-white/20">Value</p>
+                          <div className="flex items-center gap-2">
+                            <p className="text-white">76.76.21.21</p>
+                            <button onClick={() => {
+                              navigator.clipboard.writeText("76.76.21.21");
+                              addToast("IP Copied", "success");
+                            }} className="text-white/20 hover:text-white transition-colors">
+                              <Copy size={12} />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="p-6 bg-black/40 rounded-3xl border border-white/5 space-y-4">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-black uppercase text-aba-gold tracking-widest">WWW Subdomain</span>
+                        <span className="text-[10px] font-mono text-white/40">www.findaba.com.ng</span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-4 text-[10px] font-black uppercase tracking-widest">
+                        <div className="space-y-1">
+                          <p className="text-white/20">Type</p>
+                          <p className="text-white">CNAME</p>
+                        </div>
+                        <div className="space-y-1">
+                          <p className="text-white/20">Name</p>
+                          <p className="text-white">www</p>
+                        </div>
+                        <div className="space-y-1">
+                          <p className="text-white/20">Value</p>
+                          <div className="flex items-center gap-2">
+                            <p className="text-white truncate max-w-[60px]">cname.vercel-dns.com</p>
+                            <button onClick={() => {
+                              navigator.clipboard.writeText("cname.vercel-dns.com");
+                              addToast("CNAME Copied", "success");
+                            }} className="text-white/20 hover:text-white transition-colors">
+                              <Copy size={12} />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-6 bg-aba-gold/10 border border-aba-gold/20 rounded-3xl space-y-4">
+                    <div className="flex items-center gap-3">
+                      <Info size={16} className="text-aba-gold" />
+                      <h5 className="text-[10px] font-black uppercase text-aba-gold tracking-widest">Propagation Protocol</h5>
+                    </div>
+                    <p className="text-[10px] font-bold text-aba-gold/60 uppercase leading-relaxed tracking-widest">
+                      DNS changes can take up to 48 hours to propagate globally. Once updated, Vercel will automatically issue an SSL certificate for secure industrial trade.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="bg-white/5 p-10 rounded-[3rem] border border-white/5 space-y-8">
+                  <h4 className="text-xl font-black uppercase tracking-tight flex items-center gap-4">
+                    <Cloud className="text-aba-gold" /> Vercel Deployment Status
+                  </h4>
+                  
+                  <div className="space-y-6">
+                    <div className={`flex items-center justify-between p-6 bg-black/40 rounded-3xl border ${isProductionVercel || isVercelDomain ? 'border-aba-green/20' : 'border-white/5'}`}>
+                      <div className="flex items-center gap-4">
+                        <div className="w-10 h-10 bg-white/5 rounded-xl flex items-center justify-center">
+                          <Globe size={20} className={isProductionVercel || isVercelDomain ? "text-aba-green" : "text-white/40"} />
+                        </div>
+                        <div className="space-y-1">
+                          <p className="text-[10px] font-black uppercase text-white tracking-widest">findabaos-six.vercel.app</p>
+                          <p className={`text-[8px] font-bold uppercase tracking-widest ${isProductionVercel || isVercelDomain ? 'text-aba-green' : 'text-white/40'}`}>
+                            {isProductionVercel || isVercelDomain ? 'Valid Configuration' : 'Secondary Node'}
+                          </p>
+                        </div>
+                      </div>
+                      <div className={`px-3 py-1 rounded-full ${isProductionVercel ? 'bg-aba-green/10 border border-aba-green/20' : 'bg-white/5 border border-white/10'}`}>
+                        <span className={`text-[8px] font-black uppercase tracking-widest ${isProductionVercel ? 'text-aba-green' : 'text-white/40'}`}>
+                          {isProductionVercel ? 'Production' : 'Preview'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className={`flex items-center justify-between p-6 bg-black/40 rounded-3xl border ${isCustomDomainActive ? 'border-aba-green/20' : 'border-red-500/10 opacity-50'}`}>
+                      <div className="flex items-center gap-4">
+                        <div className="w-10 h-10 bg-white/5 rounded-xl flex items-center justify-center">
+                          <Globe size={20} className={isCustomDomainActive ? "text-aba-green" : "text-white/40"} />
+                        </div>
+                        <div className="space-y-1">
+                          <p className="text-[10px] font-black uppercase text-white tracking-widest">findaba.com.ng</p>
+                          <p className={`text-[8px] font-bold uppercase tracking-widest ${isCustomDomainActive ? 'text-aba-green' : 'text-red-500'}`}>
+                            {isCustomDomainActive ? 'Valid Configuration' : 'Invalid Configuration'}
+                          </p>
+                        </div>
+                      </div>
+                      <div className={`px-3 py-1 rounded-full ${isCustomDomainActive ? 'bg-aba-green/10 border border-aba-green/20' : 'bg-red-500/10 border border-red-500/20'}`}>
+                        <span className={`text-[8px] font-black uppercase tracking-widest ${isCustomDomainActive ? 'text-aba-green' : 'text-red-500'}`}>
+                          {isCustomDomainActive ? 'Production' : 'Inactive'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="pt-8">
+                      <a 
+                        href="https://vercel.com/neds-projects-eccde4e9/findaba.os/settings/domains" 
+                        target="_blank" 
+                        rel="noopener noreferrer"
+                        className="w-full py-5 bg-white text-black rounded-full font-black uppercase text-[10px] tracking-[0.3em] flex items-center justify-center gap-3 hover:bg-aba-gold transition-all"
+                      >
+                        Open Vercel Dashboard <ChevronRight size={16} />
+                      </a>
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
           )}
 
@@ -701,14 +1127,18 @@ const Admin: React.FC<any> = ({ setView, userRole, userEmail }) => {
                       variant="secondary"
                       size="sm"
                       icon={Copy}
-                      onClick={() => {
-                        navigator.clipboard.writeText(
-                          "Check SUPABASE_SCHEMA.sql in root",
-                        );
-                        addToast("Schema Reference Copied", "success");
+                      onClick={async () => {
+                        try {
+                          const response = await fetch('/SUPABASE_SCHEMA.sql');
+                          const sql = await response.text();
+                          navigator.clipboard.writeText(sql);
+                          addToast("Master SQL Schema Copied! Run this in your Supabase SQL Editor.", "success");
+                        } catch (err) {
+                          addToast("Failed to load schema file. Check root directory.", "error");
+                        }
                       }}
                     >
-                      Copy Reference
+                      Copy Master SQL
                     </IndustrialButton>
                   }
                 />
@@ -1055,14 +1485,36 @@ const Admin: React.FC<any> = ({ setView, userRole, userEmail }) => {
                           {b.name}
                         </h5>
                         <p className="text-[8px] font-bold text-white/30 uppercase tracking-widest mt-1">
-                          {b.category}
+                          {b.category} • {b.subscription_tier}
                         </p>
                       </div>
                     </div>
-                    <ChevronRight
-                      size={20}
-                      className="text-white/20 group-hover:text-aba-gold transition-colors"
-                    />
+                    <div className="flex items-center gap-2">
+                      <select 
+                        value={b.subscription_tier}
+                        onChange={async (e) => {
+                          const newTier = e.target.value;
+                          const sb = getSupabase();
+                          if (sb) {
+                            const { error } = await sb.from('businesses').update({ subscription_tier: newTier }).eq('id', b.id);
+                            if (error) addToast("Tier Update Fault", "error");
+                            else {
+                              addToast(`${b.name} Tier Updated to ${newTier}`, "success");
+                              refreshAllData();
+                            }
+                          }
+                        }}
+                        className="bg-white/5 border border-white/10 rounded-lg py-1 px-2 text-[8px] font-black uppercase text-aba-gold outline-none focus:border-aba-gold transition-all"
+                      >
+                        <option value="Free" className="bg-aba-dark">Free</option>
+                        <option value="Verified" className="bg-aba-dark">Verified (1000)</option>
+                        <option value="Premium" className="bg-aba-dark">Premium</option>
+                      </select>
+                      <ChevronRight
+                        size={20}
+                        className="text-white/20 group-hover:text-aba-gold transition-colors"
+                      />
+                    </div>
                   </div>
                 ))}
               </div>

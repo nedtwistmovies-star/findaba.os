@@ -33,7 +33,7 @@ const MOCK_DRIVERS: Vehicle[] = [
   {
     id: 'v2',
     owner_email: 'driver2@findaba.com',
-    driver_name: 'Mazi Emeka',
+    driver_name: 'Emeka',
     driver_phone: '+234 810 555 4444',
     driver_nin: '09876543210',
     plate_number: 'ARI-772-AB',
@@ -139,7 +139,7 @@ const CarryMe: React.FC<{ setView: (v: ViewState) => void }> = ({ setView }) => 
                        <div className="w-1.5 h-1.5 rounded-full bg-aba-green animate-pulse" />
                        <h2 className="text-xl font-black uppercase tracking-tight text-aba-dark">Carry-Me</h2>
                     </div>
-                    <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Aba Executive Transport v4.0</p>
+                    <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Aba Executive Transport v6.0</p>
                  </div>
 
                  <div className="space-y-3">
